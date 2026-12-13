@@ -3,14 +3,14 @@
 **Repo:** yes-dev (crimsonsunset fork of dev-newb/yes-dev), plus computer-settings and McpMux config
 **Ticket:** [crimsonsunset/yes-dev#2](https://github.com/crimsonsunset/yes-dev/issues/2)
 **Branch:** main (direct commits, matching this repo's history)
-**Status:** prototype engine works against a live prompt; packaging and wiring not started
+**Status:** engine hardened and verified live (Phase 1); docs, Ansible and McpMux wiring next
 **Effort:** ~half a day across three repos
 
 ## Flow state
 
 | Field | Value |
 |---|---|
-| Gate | 2 (plan ready) |
+| Gate | 4 (Phase 1 done) |
 | Ticket | [#2](https://github.com/crimsonsunset/yes-dev/issues/2) |
 | Branch | main |
 | Repos | yes-dev, computer-settings, McpMux space config |
@@ -64,7 +64,7 @@ one safety net that matters unattended (the burst guard) moves into it.
 | Launch Chrome with `--force-renderer-accessibility=basic` | The only thing that made Chrome publish its native-UI tree (see Overview). `basic` instead of full keeps web content out of the tree, so pages don't pay full a11y cost |
 | Engine-only, no tray | A headless box has no tray to show. `watcher_linux.py` owns the burst guard itself: more than 60 approvals in 60 s pauses it for 60 s, the same default as the other builds. No arm timer: the box exists to be driven by agents, so "on" is the steady state |
 | Scan only the app's direct children for the alert | The alert shows up at depth 1 under the application. Never walking into frames keeps every sweep out of web content, the lesson from `shave-down-macos-scan.md` |
-| Log `[ACTION]` only after the alert is verified gone | Matches the log contract in `watcher_mac.py`. The prototype logs after `press` returns, and the live test logged 5 approvals for 3 clients (2 were leftover prompts from earlier probes, but the count still can't be trusted until dismissal is checked). Fixed in Phase 1 |
+| Log `[ACTION]` only after the alert is verified gone | Matches the log contract in `watcher_mac.py`. The prototype logged after `press` returned, which can't be trusted for a count. Phase 1 waits for `STATE_DEFUNCT` |
 | Logs under `$XDG_STATE_HOME/yes-dev/` (`~/.local/state/yes-dev/yes-dev.log`) | XDG location for state that persists. Same line format and 1 MB rollover as the other builds, so the log stays readable by the same tooling |
 | Start the engine and Chrome from XFCE autostart (`~/.config/autostart/*.desktop`) | The session already has the right `DISPLAY` and `DBUS_SESSION_BUS_ADDRESS`. Running from SSH gets a different D-Bus and sees an empty desktop (found while probing). A systemd user unit would need an import-environment step to get the same values |
 | Make a user-level `google-chrome.desktop` override that adds the flag | Covers Chrome started from the panel, the menu, or as the default browser. Editing `/usr/share/applications` would be undone by every Chrome update |
@@ -136,18 +136,29 @@ Mac (McpMux) ──ssh stdio──▶ erebor: npx chrome-devtools-mcp --autoConn
 
 ## Phasing
 
-### Phase 1: Harden the engine (~1 hour)
+### Phase 1: Harden the engine (~1 hour) - done
 
-- After `press`, poll for up to 2 s until no matching alert is left (AT-SPI
-  refs to a closed alert throw, which counts as gone). Only then write `[ACTION]`
-- Add `--once` (one sweep, print findings, exit) to match `watcher_mac.py`
-- Add a single-instance lock (`fcntl.flock` on a file in the state dir), so a
-  second autostart can't double-press
-- Commit to `main`
+- After `press`, poll up to 2 s for the alert to report `STATE_DEFUNCT` (a ref
+  that throws also counts as gone). Only then write `[ACTION]`. Probed live:
+  a real dismissal goes DEFUNCT in 2-55 ms and leaves the app's children
+- Queued prompts are separate alerts with their own AT-SPI paths, all present
+  at once, so the sweep presses each in turn
+- Wait out Chromium's 500 ms input protector (`ACTIVATION_GUARD_S = 0.6`, the
+  same as macOS), measured from the sweep that first saw each alert. Without
+  it, a press on a brand-new alert returned success, did nothing, and hit the
+  2 s verify timeout
+- Don't warn about a missing Allow button until the alert is older than 2 s.
+  Chrome publishes the alert before its buttons
+- `--once`, and an `fcntl.flock` single-instance lock in the state dir
+- Live check kept as [`tests/linux/live-consent.sh`](../../tests/linux/live-consent.sh)
 
-**Outcome:** on erebor, 3 parallel attaches from a clean state give exactly 3
-`[ACTION]` lines and 3 connected clients. A second engine started by hand exits
-right away with a "lock held" message.
+**Outcome (measured):** 3, 5 and 8 parallel attaches each passed with exactly
+one `[ACTION]` per client and clients connected in ~0.8 s. Four repeat runs of
+3 passed with no warnings. A second engine exits 1 on the lock.
+
+Found along the way: if a client gives up (timeout) before its prompt is
+answered, Chrome leaves the prompt up. The next engine start approves it,
+which is harmless, but it does count as an approval.
 
 ### Phase 2: Docs (~30 min)
 
