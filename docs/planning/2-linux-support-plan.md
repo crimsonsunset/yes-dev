@@ -3,14 +3,14 @@
 **Repo:** yes-dev (crimsonsunset fork of dev-newb/yes-dev), plus computer-settings and McpMux config
 **Ticket:** [crimsonsunset/yes-dev#2](https://github.com/crimsonsunset/yes-dev/issues/2)
 **Branch:** main (direct commits, matching this repo's history)
-**Status:** engine, docs and Ansible done and verified on a cold boot; McpMux needs the server connected and bound
+**Status:** done. McpMux drives erebor's real Chrome unattended, verified after a cold boot
 **Effort:** ~half a day across three repos
 
 ## Flow state
 
 | Field | Value |
 |---|---|
-| Gate | 4 (Phases 1-3 done, 4 waiting on the McpMux connect) |
+| Gate | done |
 | Ticket | [#2](https://github.com/crimsonsunset/yes-dev/issues/2) |
 | Branch | main |
 | Repos | yes-dev, computer-settings, McpMux space config |
@@ -187,21 +187,17 @@ came up on its own, Chrome was running with
 9222 was listening, and 3 parallel attaches connected in 0.75-0.9 s with 3
 `[ACTION]` lines. Immich was back (200).
 
-### Phase 4: McpMux and end-to-end (~30 min) - in progress
+### Phase 4: McpMux and end-to-end (~30 min) - done
 
 - Added `chrome-devtools-erebor` to the space JSON, cloned from rivendell with
-  the host changed to `joe@192.168.0.190`. McpMux picked it up from the file
-  (`Added server from user config`) but shows it `bindable` / `disconnected`
-  with no tools discovered. It needs connecting in McpMux and adding to the
-  same feature sets as rivendell (`All`, `bundle:browser`)
-- The exact command from that entry, run directly over stdio:
-  `initialize` → 37 tools → `list_pages` returned erebor's real tabs
-  (New Tab, Takeout - Google Drive) in 3.1 s, with one `[ACTION]` in the
-  engine log and nobody at the screen
-- computer-settings changes not committed yet
+  the host changed to `joe@192.168.0.190`. After an McpMux restart it is
+  `ready`, with 37 tools, all in the `All` feature set
+- computer-settings pushed as `42011e54`
 
-**Outcome:** the MCP itself works end to end. Left: an McpMux tool call
-through the mux, once the server is connected and bound.
+**Outcome (measured):** `mcpmux_invoke_tool` → `list_pages` on
+`chrome-devtools-erebor` returned erebor's real tabs (New Tab, Takeout -
+Google Drive), the engine logged `[ACTION]` at the same moment, and nobody
+touched the CRD screen.
 
 ## Key files referenced
 
