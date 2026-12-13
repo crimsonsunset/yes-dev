@@ -10,7 +10,7 @@
 
 | Field | Value |
 |---|---|
-| Gate | 4 (Phase 1 done) |
+| Gate | 4 (Phases 1-2 done) |
 | Ticket | [#2](https://github.com/crimsonsunset/yes-dev/issues/2) |
 | Branch | main |
 | Repos | yes-dev, computer-settings, McpMux space config |
@@ -160,13 +160,16 @@ Found along the way: if a client gives up (timeout) before its prompt is
 answered, Chrome leaves the prompt up. The next engine start approves it,
 which is harmless, but it does count as an approval.
 
-### Phase 2: Docs (~30 min)
+### Phase 2: Docs (~30 min) - done
 
-- `docs/linux.md`, README platform line, `requirements.txt` comment, CHANGELOG entry
-- Commit and push to `crimsonsunset/yes-dev`
+- [`docs/linux.md`](../linux.md): install, the Chrome flag, running and
+  autostart, behavior, limits, a troubleshooting table, and the live check
+- README: intro line, a "Start on Linux" section, and the docs index
+- `requirements.txt` comment, CHANGELOG `Unreleased` entry with the measurements
 
 **Outcome:** following `docs/linux.md` on a fresh X11 box is enough to get a
-prompt approved, with no other source needed.
+prompt approved, with no other source needed. Phase 3 checks this for real:
+the Ansible tasks are built from the guide alone.
 
 ### Phase 3: Ansible on erebor (~1.5 hours)
 
