@@ -1,6 +1,6 @@
 """Yes, Dev - Windows tray control for the Chrome remote-debugging auto-approver.
 
-The PowerShell engine (watcher.ps1) does the UI Automation work. This owns its
+The supervisor runs scoped PowerShell workers for UI Automation. This owns their
 lifetime, exposes the options in a tray menu, and tails the log so approvals are
 visible and a runaway burst can be caught.
 
@@ -20,10 +20,27 @@ from collections import deque
 from datetime import datetime, timedelta
 from pathlib import Path
 
+# Run the launch guard before third-party imports so import failures are recorded.
+if __name__ == "__main__":
+    try:
+        from windows_runtime import run
+        raise SystemExit(run(Path(__file__)))
+    except Exception:
+        import traceback
+        try:
+            failure_dir = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "YesDev"
+            failure_dir.mkdir(parents=True, exist_ok=True)
+            with (failure_dir / "bootstrap-error.log").open("a", encoding="utf-8") as stream:
+                stream.write(datetime.now().astimezone().isoformat() + "\n" + traceback.format_exc() + "\n")
+        except OSError:
+            pass
+        raise
+
 import pystray
 from PIL import Image, ImageDraw
 
 import puffs        # the cloud artwork; the status icon is the app's own cloud
+from relay_windows import RelayManager
 
 APP_NAME = "Yes, Dev"
 APP_SLUG = "yes-dev"
@@ -32,6 +49,7 @@ BASE = Path(__file__).resolve().parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))   # so `import puffs` works however we were launched
 WATCHER = BASE / "watcher.ps1"
+SUPERVISOR = BASE / "watcher_supervisor.py"
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "YesDev"
 CONFIG_PATH = DATA_DIR / "config.json"
 LOG_PATH = DATA_DIR / f"{APP_SLUG}.log"
@@ -65,6 +83,13 @@ DEFAULTS = {
     "burst_action": "ask",
     # Minutes to stay armed before disarming automatically; 0 = until turned off.
     "arm_minutes": 0,
+    # Optional browser-level CDP endpoint. Clients must connect to this relay.
+    "relay_hold": False,
+    "relay_profile": str(Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Google" / "Chrome" / "User Data"),
+    "relay_port": 9333,
+    "edge_relay_hold": False,
+    "edge_relay_profile": str(Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Microsoft" / "Edge" / "User Data"),
+    "edge_relay_port": 9334,
 }
 
 BURST_WINDOW = 60.0    # seconds
@@ -134,6 +159,30 @@ class Config(dict):
         if self.get("burst_action") not in {"ask", "stop"}:
             self["burst_action"] = DEFAULTS["burst_action"]
 
+        self["relay_hold"] = self.get("relay_hold") is True
+        if not isinstance(self.get("relay_profile"), str) or not self["relay_profile"].strip():
+            self["relay_profile"] = DEFAULTS["relay_profile"]
+            self["relay_hold"] = False
+            log("relay disabled: relay_profile must name Chrome's User Data directory")
+        if type(self.get("relay_port")) is not int or not 1024 <= self["relay_port"] <= 65535:
+            self["relay_port"] = DEFAULTS["relay_port"]
+            self["relay_hold"] = False
+            log("relay disabled: relay_port must be an integer between 1024 and 65535")
+        self["edge_relay_hold"] = self.get("edge_relay_hold") is True
+        if (not isinstance(self.get("edge_relay_profile"), str)
+                or not self["edge_relay_profile"].strip()):
+            self["edge_relay_profile"] = DEFAULTS["edge_relay_profile"]
+            self["edge_relay_hold"] = False
+            log("Edge relay disabled: invalid User Data directory")
+        if (type(self.get("edge_relay_port")) is not int
+                or not 1024 <= self["edge_relay_port"] <= 65535):
+            self["edge_relay_port"] = DEFAULTS["edge_relay_port"]
+            self["edge_relay_hold"] = False
+            log("Edge relay disabled: invalid port")
+        if self["relay_hold"] and self["edge_relay_hold"] and self["relay_port"] == self["edge_relay_port"]:
+            self["edge_relay_hold"] = False
+            log("Edge relay disabled: Chrome and Edge must use separate ports")
+
     def save(self) -> None:
         try:
             DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -154,21 +203,73 @@ class YesDev:
         self.allow_until: datetime | None = None   # burst guard snoozed by the user
         self.icon: pystray.Icon | None = None
         self._log_pos = 0
+        self._log_pending = b""
+        self._log_identity = None
         self._lock = threading.Lock()
         self._puffs = None            # built on first use; Tk costs a thread
+        self.lifecycle = None
+        self._reported_engine_exit = None
+        self.relay = RelayManager(BASE, DATA_DIR, log=log, multiplex=True)
+        self.edge_relay = RelayManager(BASE, DATA_DIR / "edge-relay", log=log, multiplex=True)
+        self._relay_status = ""
+        self._relay_error = None
+        self._quitting = False
+
+    def sync_relay(self) -> None:
+        """Relay faults cannot interrupt the independent approval engine."""
+        enabled = (self.cfg["enabled"]
+                   and not self.cfg["observe_only"] and not self.paused_reason
+                   and not self._quitting)
+        errors = []
+        statuses = []
+        for manager, prefix in ((self.relay, ""), (self.edge_relay, "edge_")):
+            try:
+                active = enabled and self.cfg[prefix + "relay_hold"]
+                if prefix and self.cfg["relay_hold"] and self.cfg["relay_port"] == self.cfg["edge_relay_port"]:
+                    active = False
+                manager.sync(bool(active), self.cfg[prefix + "relay_profile"], self.cfg[prefix + "relay_port"])
+                statuses.append(manager.status_text())
+            except Exception as exc:
+                errors.append(f"{prefix}relay control error: {exc!r}")
+                statuses.append("Relay: error")
+        status = tuple(statuses)
+        if status != self._relay_status:
+            self._relay_status = status
+            try:
+                self.refresh()
+            except Exception as exc:
+                errors.append(f"relay menu error: {exc!r}")
+        message = "; ".join(errors)
+        if message and message != self._relay_error:
+            log(message)
+        self._relay_error = message
+
+    def stop_relay(self, reason: str) -> None:
+        for manager in (self.relay, self.edge_relay):
+            try:
+                manager.stop(reason)
+            except Exception as exc:
+                log(f"relay stop error: {exc!r}")
 
     # ---------- engine lifetime ----------
 
     def engine_running(self) -> bool:
-        return self.proc is not None and self.proc.poll() is None
+        if self.proc is None:
+            return False
+        code = self.proc.poll()
+        if code is not None and self._reported_engine_exit != self.proc.pid:
+            self._reported_engine_exit = self.proc.pid
+            log(f"engine exited pid={self.proc.pid} code={code}; monitor will restart it when enabled")
+            if self.lifecycle:
+                self.lifecycle.event("engine_exit", pid=self.proc.pid, code=code, expected=False)
+        return code is None
 
     def start_engine(self) -> None:
         if self.engine_running():
             return
         browsers = "chrome,msedge" if self.cfg["include_edge"] else "chrome"
         args = [
-            "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-            "-WindowStyle", "Hidden", "-File", str(WATCHER),
+            sys.executable, str(SUPERVISOR),
             "-IntervalMs", str(self.cfg["poll_ms"]),
             "-LogPath", str(LOG_PATH),
             "-BrowserProcess", browsers,
@@ -180,9 +281,14 @@ class YesDev:
             args.append("-Observe")
 
         # Only surface approvals logged from here on, not the whole history.
-        self._log_pos = LOG_PATH.stat().st_size if LOG_PATH.exists() else 0
+        log_stat = LOG_PATH.stat() if LOG_PATH.exists() else None
+        self._log_pos = log_stat.st_size if log_stat else 0
+        self._log_identity = (log_stat.st_dev, log_stat.st_ino) if log_stat else None
+        self._log_pending = b""
         self.proc = subprocess.Popen(args, creationflags=CREATE_NO_WINDOW)
         log(f"engine started pid={self.proc.pid} log_pos={self._log_pos}")
+        if getattr(self, "lifecycle", None):
+            self.lifecycle.event("engine_started", pid=self.proc.pid)
 
         mins = int(self.cfg["arm_minutes"] or 0)
         self.disarm_at = datetime.now() + timedelta(minutes=mins) if mins else None
@@ -190,8 +296,12 @@ class YesDev:
 
     def stop_engine(self) -> None:
         if self.proc is not None and self.proc.poll() is None:
+            if self.lifecycle:
+                self.lifecycle.event("engine_stop_requested", pid=self.proc.pid)
             # Kill the tree: PowerShell may outlive a plain terminate().
             run_hidden(["taskkill", "/PID", str(self.proc.pid), "/T", "/F"])
+            if self.lifecycle:
+                self.lifecycle.event("engine_stopped", pid=self.proc.pid, code=self.proc.poll(), expected=True)
         self.proc = None
         self.disarm_at = None
 
@@ -206,7 +316,7 @@ class YesDev:
 
     def monitor(self) -> None:
         log("monitor thread started")
-        while True:
+        while not self._quitting:
             try:
                 self._tick()
             except Exception:
@@ -216,6 +326,8 @@ class YesDev:
 
     def _tick(self) -> None:
         with self._lock:
+            if self._quitting:
+                return
             # A burst pause is a speed bump, not a stop: re-arm on its own so a
             # busy stretch never leaves agents waiting on a human again.
             if self.paused_reason and self.resume_at and datetime.now() >= self.resume_at:
@@ -232,28 +344,37 @@ class YesDev:
                     self._pause("timer expired")
                     self.notify(f"Disarmed after {self.cfg['arm_minutes']} min")
             self._read_log()
+            self.sync_relay()
 
     def _read_log(self) -> None:
-        if not LOG_PATH.exists():
-            return
-        size = LOG_PATH.stat().st_size
-        if size < self._log_pos:
-            self._log_pos = 0                    # log was rotated or cleared
-        if size == self._log_pos:
-            return
-        # Binary, not text: the engine's log is UTF-8-with-BOM and CRLF, and byte
+        # Binary, not text: UTF-8 logs can have a BOM and CRLF, and byte
         # offsets from stat() are only meaningful against a binary stream.
         try:
             with LOG_PATH.open("rb") as fh:
+                # Inspect the opened file, so rotation between stat and open
+                # cannot make an old byte offset apply to a different file.
+                log_stat = os.fstat(fh.fileno())
+                identity = (log_stat.st_dev, log_stat.st_ino)
+                if identity != self._log_identity or log_stat.st_size < self._log_pos:
+                    self._log_pos = 0            # replaced, rotated or cleared
+                    self._log_pending = b""
+                    self._log_identity = identity
+                if log_stat.st_size == self._log_pos:
+                    return
                 fh.seek(self._log_pos)
-                chunk = fh.read().decode("utf-8", errors="replace")
+                chunk = self._log_pending + fh.read()
                 self._log_pos = fh.tell()
         except OSError:
             # The engine holds a brief write lock on every append. Leave _log_pos
             # alone and pick the same bytes up on the next tick.
             return
 
-        hits = sum(1 for line in chunk.splitlines() if "[ACTION]" in line)
+        complete, _, partial = chunk.rpartition(b"\n")
+        # Only the date/time/level prefix is needed for counting. Bound retained
+        # data even if a writer leaves an unusually long line unfinished.
+        self._log_pending = partial[:256]
+        hits = sum(1 for line in complete.decode("utf-8", errors="replace").splitlines()
+                   if line.split(maxsplit=3)[2:3] == ["[ACTION]"])
         if not hits:
             return
 
@@ -338,6 +459,7 @@ class YesDev:
                           if resume_after else None)
         log(f"PAUSED ({reason})" + (f", auto-resume in {int(resume_after)}s" if resume_after else ""))
         self.stop_engine()
+        self.sync_relay()
         self.refresh()
 
     # ---------- tray plumbing ----------
@@ -427,6 +549,7 @@ class YesDev:
             self.recent.clear()
             self.cfg.save()
             self.start_engine() if self.cfg["enabled"] else self.stop_engine()
+            self.sync_relay()
         self.refresh()
 
     def toggle(self, key: str, restart: bool = False):
@@ -436,6 +559,7 @@ class YesDev:
                 self.cfg.save()
                 if restart:
                     self.restart_engine()
+                self.sync_relay()
             self.refresh()
         return handler
 
@@ -449,6 +573,7 @@ class YesDev:
                     self.disarm_at = datetime.now() + timedelta(minutes=mins) if mins else None
                 if restart:
                     self.restart_engine()
+                self.sync_relay()
             self.refresh()
         return handler
 
@@ -496,7 +621,12 @@ class YesDev:
         return handler
 
     def quit(self) -> None:
-        self.stop_engine()
+        if self.lifecycle:
+            self.lifecycle.request_exit("tray_quit")
+        with self._lock:
+            self._quitting = True
+            self.stop_relay("tray_quit")
+            self.stop_engine()
         if self._puffs:
             self._puffs.shutdown()
         if self.icon:
@@ -519,7 +649,7 @@ class YesDev:
                 for label, val in ARM_CHOICES
             ])),
             I("Speed", M(*[
-                I(label, lambda _, v=val: self.set_value("poll_ms", v, restart=True)(),
+                I(label, self.set_value("poll_ms", val, restart=True),
                   checked=lambda _, v=val: self.cfg["poll_ms"] == v, radio=True)
                 for label, val in POLL_CHOICES
             ])),
@@ -539,6 +669,14 @@ class YesDev:
                   for label, val in BURST_ACTIONS],
             )),
             I("Options", M(
+                I("Keep one Chrome connection open",
+                  lambda _: self.toggle("relay_hold")(),
+                  checked=lambda _: self.cfg["relay_hold"]),
+                I(lambda _: "Chrome " + self.relay.status_text(), None, enabled=False),
+                I("Keep one Edge connection open",
+                  lambda _: self.toggle("edge_relay_hold")(),
+                  checked=lambda _: self.cfg["edge_relay_hold"]),
+                I(lambda _: "Edge " + self.edge_relay.status_text(), None, enabled=False),
                 I("Observe only (log, don't click)",
                   lambda _: self.toggle("observe_only", restart=True)(),
                   checked=lambda _: self.cfg["observe_only"]),
@@ -548,6 +686,9 @@ class YesDev:
             )),
             M.SEPARATOR,
             I("Open log", self.open_path(LOG_PATH)),
+            I("Open relay log", self.open_path(DATA_DIR / "relay.log")),
+            I("Open Edge relay log", self.open_path(DATA_DIR / "edge-relay" / "relay.log")),
+            I("Open startup/exit records", self.open_path(DATA_DIR / "lifecycle")),
             I("Open config", self.open_path(CONFIG_PATH)),
             I("Quit", lambda _: self.quit()),
         )
@@ -559,24 +700,67 @@ class YesDev:
             f"{APP_NAME} - starting", self.build_menu(),
         )
         threading.Thread(target=self.monitor, daemon=True).start()
-        self.icon.run()
+        if self.lifecycle:
+            handlers = self.icon._message_handlers
+            original_stop = handlers[0x040A]  # pystray WM_STOP
+
+            def stopped(wparam, lparam):
+                self.lifecycle.request_exit("tray_loop_stopped")
+                return original_stop(wparam, lparam)
+
+            def query_end(wparam, lparam):
+                self.lifecycle.event("windows_query_end_session", flags=lparam)
+                return 1
+
+            def end_session(wparam, lparam):
+                self.lifecycle.event("windows_end_session", ending=bool(wparam), flags=lparam)
+                if wparam:
+                    self.lifecycle.request_exit("windows_session_end")
+                    self.icon.stop()
+                return 0
+
+            handlers[0x040A] = stopped
+            handlers[0x0011] = query_end
+            handlers[0x0016] = end_session
+
+            def setup(icon):
+                icon.visible = True
+                self.lifecycle.ready()
+
+            self.icon.run(setup=setup)
+        else:
+            self.icon.run()
 
 
-def main() -> int:
+def main(lifecycle=None) -> int:
     # One tray instance; a second would fight the first over the engine.
-    handle = ctypes.windll.kernel32.CreateMutexW(None, False, "Global\\YesDevTray")
-    if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    from ctypes import wintypes
+    kernel.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel.CreateMutexW.restype = wintypes.HANDLE
+    kernel.ReleaseMutex.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel.CreateMutexW(None, True, "Global\\YesDevTray")
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        if lifecycle:
+            lifecycle.request_exit("duplicate_instance")
+        kernel.CloseHandle(handle)
         return 0
-    app = YesDev()
+    app = None
     try:
+        app = YesDev()
+        app.lifecycle = lifecycle
         app.run()
     finally:
-        app.stop_engine()
-        if app._puffs:
+        if app:
+            with app._lock:
+                app._quitting = True
+                app.stop_relay("tray_exit")
+                app.stop_engine()
+        if app and app._puffs:
             app._puffs.shutdown()
-        ctypes.windll.kernel32.ReleaseMutex(handle)
+        kernel.ReleaseMutex(handle)
+        kernel.CloseHandle(handle)
     return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

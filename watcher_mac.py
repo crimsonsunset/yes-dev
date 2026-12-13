@@ -66,9 +66,11 @@ except ImportError:  # allow running from another cwd
     from platform_mac import DATA_DIR, LOG_PATH, ensure_data_dir, is_trusted
 
 try:
+    import objc
     from ApplicationServices import (
         AXUIElementCreateApplication,
-        AXUIElementCopyAttributeValue,
+        AXUIElementCopyMultipleAttributeValues,
+        kAXCopyMultipleAttributeOptionStopOnError,
         AXUIElementPerformAction,
         AXUIElementSetAttributeValue,
         AXValueGetValue,
@@ -77,7 +79,7 @@ try:
         kAXValueCGPointType,
         kAXValueCGSizeType,
     )
-    from AppKit import NSRunningApplication, NSWorkspace
+    from AppKit import NSRunningApplication, NSUserDefaults, NSWorkspace
     from Quartz import (
         CGEventCreateKeyboardEvent,
         CGEventPostToPid,
@@ -136,13 +138,17 @@ assert not _is_consent_host("", True, False)
 POLL_MS_DEFAULT = 250
 DEDUPE_SECONDS = 2.0     # don't re-press one dialog mid-teardown ...
 DEDUPE_MAX = 400         # ... but cap the memory so a long run can't grow forever
+AUDIT_MAX = 200          # distinct sheet-candidate decisions remembered before the set resets
 # ponytail: fixed sleep, not AX notification. Bump if Chrome teardown gets slower.
 VERIFY_WAIT_S = 0.5
 # pyobjc does not re-export Carbon's kVK_* virtual keycodes.
 VK_TAB = 0x30
 VK_SPACE = 0x31
 # Chromium's InputEventActivationProtector drops input within 500ms of a
-# security-sensitive dialog appearing, so a keystroke has to wait that out.
+# security-sensitive dialog appearing. On Chrome 154 that covers AXPress too:
+# a press inside the window returns success and does nothing, and only a later
+# press clears the sheet. So both the first press and any keystroke wait it
+# out, measured from the sweep that first saw the sheet.
 ACTIVATION_GUARD_S = 0.6
 # Tab stops to walk looking for Allow: three buttons plus slack.
 MAX_TAB_STOPS = 6
@@ -190,11 +196,23 @@ def _consent_windows(pids: tuple[int, ...]) -> int:
     return waiting
 
 
+def _copy_attribute(element, name):
+    """Read one attribute through an owned array, preserving AX error codes.
+
+    PyObjC 12.2.2 leaks copied strings returned directly through CFTypeRef out
+    parameters. The array path lets the bridge balance ownership for every
+    value type, without manual CFRelease calls or version-specific patches.
+    """
+    err, values = AXUIElementCopyMultipleAttributeValues(
+        element, [name], kAXCopyMultipleAttributeOptionStopOnError, None)
+    return err, values[0] if err == kAXErrorSuccess and values else None
+
+
 def _attr(element, name):
     """One AX attribute, or None. Every read can fail (permission, torn-down
     element); callers treat None as 'not present' rather than crashing."""
     try:
-        err, value = AXUIElementCopyAttributeValue(element, name, None)
+        err, value = _copy_attribute(element, name)
     except Exception:
         return None
     return value if err == kAXErrorSuccess else None
@@ -209,7 +227,7 @@ def _ref_alive(element) -> bool | None:
     Chrome tears the dialog down, and which a live node never returns. None:
     no answer either way (Chrome busy, AX unreachable) - proof of nothing."""
     try:
-        err, _ = AXUIElementCopyAttributeValue(element, "AXRole", None)
+        err, _ = _copy_attribute(element, "AXRole")
     except Exception:
         return None
     if err == kAXErrorSuccess:
@@ -288,6 +306,25 @@ def _has_dialog_heading(element, depth: int = 0) -> bool:
     return False
 
 
+def _keyboard_navigation() -> bool:
+    """Whether Tab moves focus between controls on this Mac.
+
+    System Settings > Keyboard > Keyboard navigation, stored as bit 2 of
+    AppleKeyboardUIMode, off by default. (Not the Accessibility pane's Full
+    Keyboard Access, which is a separate feature.) Chrome's dialogs follow it.
+    Measured on Chrome 154: with it off, the AXFocused write on Allow reads back
+    false and Tab never reaches the button, so neither keyboard route can work;
+    with it on, the focus write lands and Space grants.
+
+    @returns True when Tab can reach buttons.
+    """
+    try:
+        mode = NSUserDefaults.standardUserDefaults().integerForKey_("AppleKeyboardUIMode")
+    except Exception:
+        return False
+    return bool(int(mode) & 2)
+
+
 def _is_visible(element) -> bool:
     """Skip hidden/offscreen elements: a dismissed dialog lingers briefly in the
     tree and would otherwise be approved a second time."""
@@ -303,7 +340,8 @@ def _is_visible(element) -> bool:
 class Engine:
     def __init__(self, observe: bool = False, poll_ms: int = POLL_MS_DEFAULT,
                  include_edge: bool = False, log_path: Path = LOG_PATH,
-                 exit_with_parent: bool = False, diagnostics: bool = False) -> None:
+                 exit_with_parent: bool = False, diagnostics: bool = False,
+                 parent_pid: int = 0) -> None:
         self.observe = observe
         self.poll_s = max(0.05, poll_ms / 1000.0)
         self.bundles = CHROME_BUNDLES + (EDGE_BUNDLES if include_edge else ())
@@ -311,8 +349,13 @@ class Engine:
         self.approved = 0
         self.exit_with_parent = exit_with_parent
         self.diagnostics = diagnostics
-        self._parent_pid = os.getppid()
+        # The supervisor's own pid when it passed one. Reading getppid() here is
+        # too late if the supervisor died while this process was still starting:
+        # the engine would record launchd as its parent and never notice.
+        self._parent_pid = parent_pid or os.getppid()
         self._seen: dict[str, float] = {}    # dedupe key -> last-press wall clock
+        self._audited: set[tuple] = set()    # sheet-candidate decisions already logged
+        self._first_seen: dict[str, float] = {}  # dedupe key -> sweep clock when first seen
         self._next_diagnostic_at = 0.0
         self._screen_was_locked = False
         self._locked_dialogs = -1
@@ -383,18 +426,31 @@ class Engine:
                 label = _element_label(candidate)
                 is_dialog = _is_dialog_role(candidate)
                 has_heading = False
-                if is_dialog and not DIALOG_PATTERN.match(label):
+                # The heading walk is for the untitled shape only. A titled
+                # dialog that is not the prompt (a JavaScript alert, say) is
+                # rejected on its title; walking it would cost the same eight
+                # children by five levels and change nothing.
+                if is_dialog and label == "":
                     has_heading = _has_dialog_heading(candidate)
                 accepted = _is_consent_host(label, has_heading, is_dialog)
                 if is_dialog:
                     # Left in on purpose. Chrome 153's sheet has an empty title,
                     # so a miss here is otherwise invisible (hosts=0, no buttons).
-                    self.log(
-                        f"sheet candidate label={label!r} heading={has_heading} "
-                        f"accept={accepted} role={_attr(candidate, 'AXRole')} "
-                        f"subrole={_attr(candidate, 'AXSubrole')}",
-                        "AUDIT",
-                    )
+                    # Once per distinct decision, not once per sweep: an alert
+                    # left standing would otherwise write four lines a second
+                    # for as long as it stood, and bury the lines that matter.
+                    decision = (label, has_heading, accepted,
+                                str(_attr(candidate, "AXRole")),
+                                str(_attr(candidate, "AXSubrole")))
+                    if decision not in self._audited:
+                        if len(self._audited) >= AUDIT_MAX:
+                            self._audited.clear()
+                        self._audited.add(decision)
+                        self.log(
+                            f"sheet candidate label={label!r} heading={has_heading} "
+                            f"accept={accepted} role={decision[3]} subrole={decision[4]}",
+                            "AUDIT",
+                        )
                 if accepted:
                     self._add_host(candidate, hits, seen)
         return hits
@@ -491,20 +547,6 @@ class Engine:
             "AUDIT",
         )
 
-    def _raise_host(self, host) -> None:
-        """Best-effort AXRaise on the sheet and its parent window so the click lands."""
-        try:
-            AXUIElementPerformAction(host, "AXRaise")
-        except Exception:
-            pass
-        parent = _attr(host, "AXParent")
-        if parent is None:
-            return
-        try:
-            AXUIElementPerformAction(parent, "AXRaise")
-        except Exception:
-            pass
-
     def _sheet_still_up(self, host, button) -> bool:
         """True while the sheet that was pressed - that AX node, not whatever
         now sits at its coordinates - is still on screen with its Allow button.
@@ -567,7 +609,51 @@ class Engine:
             CGEventPostToPid(pid, event)
         self.log(f"  sent {name} to pid {pid}", "AUDIT")
 
-    def _key_approve(self, pid: int, host, button) -> bool:
+    def _sheet_state(self, host, button) -> str:
+        """The pressed sheet as the keyboard path needs to see it.
+
+        'live': both refs answer and the sheet is on screen. 'gone': a ref
+        answers -25202, which only a torn-down node does, or the sheet has
+        left the screen. 'unknown': no answer (Chrome busy, AX unreachable),
+        which proves nothing either way.
+
+        _sheet_still_up is the negative form and says True for 'unknown',
+        which is right for judging an approval and wrong for sending a key:
+        a keystroke needs the positive form. 'Not proven gone' is not enough.
+
+        @param host - The sheet that was pressed.
+        @param button - Its Allow button.
+        @returns 'live', 'gone' or 'unknown'.
+        """
+        host_alive = _ref_alive(host)
+        button_alive = _ref_alive(button)
+        if host_alive is False or button_alive is False:
+            return "gone"
+        if host_alive is None or button_alive is None:
+            return "unknown"
+        return "live" if _is_visible(host) else "gone"
+
+    def _no_key(self, state: str, when: str, pressed: str) -> str | None:
+        """What to report when the gate closed and no key was sent.
+
+        A sheet proven gone was dismissed by the AXPress already sent, the
+        slow-teardown case seen under multi-client load: that is the approval,
+        reported as such so the tray's burst guard counts it, not as a FAILED
+        line for a sheet nobody can find. One that stopped answering proves
+        nothing and is retried next sweep.
+
+        @param state - 'gone' or 'unknown' from _sheet_state.
+        @param when - Where in the keyboard path the gate closed, for the log.
+        @param pressed - How the sheet was pressed before the keyboard path.
+        @returns pressed for a sheet proven gone, None otherwise.
+        """
+        if state == "gone":
+            self.log(f"  sheet gone {when} - late {pressed} teardown, no key sent", "AUDIT")
+            return pressed
+        self.log(f"  sheet not answering {when} - no key sent, retrying next sweep", "AUDIT")
+        return None
+
+    def _key_approve(self, pid: int, host, button, pressed: str = "AXPress") -> str | None:
         """Activate Allow with the keyboard. No pointer, no app activation.
 
         Two ways in. If Chrome honours an AXFocused write, Space on the
@@ -575,13 +661,34 @@ class Engine:
         until the button reports focus, which also tells the log how many stops
         away it is in case Chrome adds a control to the sheet.
 
+        Every keystroke is gated on the sheet that was pressed still being the
+        live, visible node it was: before the focus write, before each Tab, and
+        again immediately before Space, which must also find Allow still
+        focused. A key posted after the sheet has gone lands on whatever Chrome
+        focuses next - the page, or the default button of a queued successor -
+        so the gate closing means no more keys, whatever else it means.
+
         @param pid - Chrome process showing the sheet.
-        @param host - The sheet, used only to verify dismissal.
+        @param host - The sheet, used to gate each key and to verify dismissal.
         @param button - The Allow button.
-        @returns True once the sheet is verified gone.
+        @param pressed - How the sheet was pressed before this, for the log and
+            for the report when that press turns out to have worked late.
+        @returns 'Space' once the sheet is verified gone after the keystroke,
+            pressed when it went before any key was needed, None while it
+            still stands or stopped answering.
         """
+        state = self._sheet_state(host, button)
+        if state != "live":
+            return self._no_key(state, "before the focus write", pressed)
         if not self._focus_button(button):
+            if not _keyboard_navigation():
+                self.log("  Tab walk skipped: Keyboard navigation (System Settings > Keyboard) "
+                         "is off, so Tab cannot reach a button in a Chrome dialog", "AUDIT")
+                return None
             for stop in range(MAX_TAB_STOPS):
+                state = self._sheet_state(host, button)
+                if state != "live":
+                    return self._no_key(state, f"after {stop} Tab(s)", pressed)
                 self._key(pid, VK_TAB, "Tab")
                 time.sleep(0.1)
                 if _attr(button, "AXFocused"):
@@ -589,36 +696,52 @@ class Engine:
                     break
             else:
                 self.log(f"  Allow never took focus in {MAX_TAB_STOPS} Tabs", "AUDIT")
-                return False
+                return None
+        state = self._sheet_state(host, button)
+        if state != "live":
+            return self._no_key(state, "before Space", pressed)
+        if not _attr(button, "AXFocused"):
+            self.log("  Allow not focused at the moment of Space - not sending", "AUDIT")
+            return None
         self._key(pid, VK_SPACE, "Space")
         time.sleep(VERIFY_WAIT_S)
         self._log_press_state(host, button, "after Space")
-        return not self._sheet_still_up(host, button)
+        if self._sheet_still_up(host, button):
+            return None
+        return "Space"
 
     def _approve(self, pid: int, host, button) -> str | None:
         """Dismiss the consent sheet. Returns how it fell, only once the sheet is
         verified gone. Does not move the pointer or activate Chrome.
 
         One AXPress, which is enough on Chrome 151. On Chrome 153 that returns
-        success without running Allow, so the keyboard follows. A second AXPress
-        is never sent: it removes the sheet and leaves the socket unapproved,
-        which reads as success and is not. A sheet that survives both is retried
-        next sweep.
+        success without running Allow, so the keyboard follows - through a gate
+        that re-reads the pressed refs before every key, because the AXPress
+        can also take effect late (slow teardown under load) and a keystroke
+        after that has nowhere safe to land. A second AXPress is never sent:
+        it removes the sheet and leaves the socket unapproved, which reads as
+        success and is not. A sheet that survives both is retried next sweep.
+
+        Nothing raises the sheet's window first. AXRaise was a leftover from when
+        the fallback was a pointer click, which needed the window on top; AXPress
+        and the keystroke both target the element directly. Raising only reordered
+        the user's Chrome windows, putting the one with the sheet above whichever
+        window they were working in.
         """
         seen_at = time.monotonic()
-        self._raise_host(host)
         ax_ok = self._press(button) is not None
+        # A sheet that goes without a successful press was dismissed by something
+        # else - teardown, or the user. Say so rather than credit a press.
+        pressed = "AXPress" if ax_ok else "AlreadyDismissed"
         time.sleep(VERIFY_WAIT_S)
         self._log_press_state(host, button, "after first AXPress")
         if not self._sheet_still_up(host, button):
-            return "AXPress" if ax_ok else "AXRaise"
+            return pressed
 
         guard_left = ACTIVATION_GUARD_S - (time.monotonic() - seen_at)
         if guard_left > 0:
             time.sleep(guard_left)
-        if self._key_approve(pid, host, button):
-            return "Space"
-        return None
+        return self._key_approve(pid, host, button, pressed)
 
     def _element_summary(self, element) -> str:
         """Return the AX identity and geometry used to audit a pending click."""
@@ -708,6 +831,25 @@ class Engine:
                         continue
 
                     key = self._dedupe_key(host)
+                    # A sheet is pressed only once it has stood for the
+                    # activation guard. Chrome 154, three clients queued: every
+                    # press made within a poll of the sheet appearing returned
+                    # success and did nothing, and every press made a second
+                    # later granted. A queued successor is drawn the instant
+                    # its predecessor goes and shares this key, so the clock
+                    # is reset on each verified approval below.
+                    if not self.observe:
+                        # Stamped here, not from the sweep's `now`: the AX walk
+                        # above can take 100ms or more, and the guard is
+                        # measured from when the sheet was actually seen.
+                        first = self._first_seen.get(key)
+                        if first is None:
+                            self._first_seen[key] = time.time()
+                            self.log(f"  sheet first seen key={key} - pressing once the "
+                                     f"activation guard has passed", "AUDIT")
+                            continue
+                        if time.time() - first < ACTIVATION_GUARD_S:
+                            continue
                     last = self._seen.get(key)
                     if last is not None and now - last < DEDUPE_SECONDS:
                         self.log(f"  sheet deduped key={key} - not pressing", "AUDIT")
@@ -739,11 +881,12 @@ class Engine:
                     # next sweep instead of sitting out the window.
                     self._seen.pop(key, None)
                     if how:
+                        self._first_seen.pop(key, None)
                         self.approved += 1
                         self.log(f"  APPROVED via {how}", "ACTION")
                         self.log(f"  total approved this session: {self.approved}")
                     else:
-                        self.log("  FAILED: sheet still up after AXPress and Space - retrying next sweep", "ERROR")
+                        self.log("  FAILED: sheet not verified gone after AXPress and the keyboard path - retrying next sweep", "ERROR")
                 except Exception as exc:
                     self.log(f"  host error: {exc!r}", "ERROR")
 
@@ -751,6 +894,9 @@ class Engine:
         if len(self._seen) > DEDUPE_MAX:
             cutoff = now - 300
             self._seen = {k: v for k, v in self._seen.items() if v >= cutoff}
+        if len(self._first_seen) > DEDUPE_MAX:
+            cutoff = now - 300
+            self._first_seen = {k: v for k, v in self._first_seen.items() if v >= cutoff}
         if is_diagnostic_sweep:
             self.log("diagnostic sweep complete", "DIAG")
 
@@ -775,7 +921,9 @@ class Engine:
                          "unsupervised", "WARN")
                 return 0
             try:
-                self.sweep()
+                # The polling loop does not enter AppKit's event loop.
+                with objc.autorelease_pool():
+                    self.sweep()
             except Exception as exc:
                 self.log(f"loop error: {exc!r}", "ERROR")
             time.sleep(self.poll_s)
@@ -792,6 +940,10 @@ def main(argv=None) -> int:
                     help="stop as soon as the launching process goes away; the "
                          "tray passes this so a dead tray cannot leave an engine "
                          "approving prompts unsupervised")
+    ap.add_argument("--parent-pid", type=int, default=0,
+                    help="the supervisor's pid, passed by the supervisor itself. Without it the "
+                         "parent is read at startup, which is too late if the parent has "
+                         "already exited: the helper then records launchd and never stops")
     ap.add_argument("--diagnostics", action="store_true",
                     help="log trust, process discovery, and AX sweep timing every 5s")
     args = ap.parse_args(argv)
@@ -799,7 +951,7 @@ def main(argv=None) -> int:
     engine = Engine(observe=args.observe, poll_ms=args.interval_ms,
                     include_edge=args.include_edge, log_path=Path(args.log_path),
                     exit_with_parent=args.exit_with_parent,
-                    diagnostics=args.diagnostics)
+                    diagnostics=args.diagnostics, parent_pid=args.parent_pid)
     if args.once:
         if not is_trusted():
             engine.log("NOT trusted for Accessibility - results will be empty.", "ERROR")
