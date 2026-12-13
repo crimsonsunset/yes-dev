@@ -141,7 +141,7 @@ daemon.
 - Restarted the engine (killed the old process; the tray relaunches it,
   `--exit-with-parent`-supervised, picking up the new code)
 - Triggered a real consent prompt against a freshly-launched Chrome, via
-  `jsg-chrome-mcp`'s `chrome-devtools_list_pages` forcing a new CDP client
+  a `chrome-devtools-mcp` `list_pages` call forcing a new CDP client
   attach
 - First cut of the scan (AXSheets-only) missed the live dialog entirely -
   found via a live probe that `AXSheets` returned 14 invalid/stale refs while
