@@ -3,14 +3,14 @@
 **Repo:** yes-dev (crimsonsunset fork of dev-newb/yes-dev), plus computer-settings and McpMux config
 **Ticket:** [crimsonsunset/yes-dev#2](https://github.com/crimsonsunset/yes-dev/issues/2)
 **Branch:** main (direct commits, matching this repo's history)
-**Status:** engine hardened and verified live (Phase 1); docs, Ansible and McpMux wiring next
+**Status:** engine, docs and Ansible done and verified on a cold boot; McpMux needs the server connected and bound
 **Effort:** ~half a day across three repos
 
 ## Flow state
 
 | Field | Value |
 |---|---|
-| Gate | 4 (Phases 1-2 done) |
+| Gate | 4 (Phases 1-3 done, 4 waiting on the McpMux connect) |
 | Ticket | [#2](https://github.com/crimsonsunset/yes-dev/issues/2) |
 | Branch | main |
 | Repos | yes-dev, computer-settings, McpMux space config |
@@ -125,8 +125,9 @@ Mac (McpMux) ──ssh stdio──▶ erebor: npx chrome-devtools-mcp --autoConn
 
 | File | Change |
 |---|---|
-| `tasks/remote-desktop.yml` | apt `nodejs npm python3-pyatspi at-spi2-core`; clone yes-dev over https; Chrome `.desktop` override; `Local State` pref; two autostart entries |
-| `defaults/main.yml` | `linux_box_yes_dev_path` |
+| `tasks/browser-automation.yml` (new) | apt `nodejs npm python3-pyatspi at-spi2-core`; clone yes-dev over https; Chrome `.desktop` override; `Local State` pref; two autostart entries |
+| `tasks/main.yml` | Import it under tag `browser_automation` |
+| `defaults/main.yml` | `linux_box_yes_dev_path`, `linux_box_chrome_a11y_flag` |
 
 **McpMux**
 
@@ -171,27 +172,36 @@ which is harmless, but it does count as an approval.
 prompt approved, with no other source needed. Phase 3 checks this for real:
 the Ansible tasks are built from the guide alone.
 
-### Phase 3: Ansible on erebor (~1.5 hours)
+### Phase 3: Ansible on erebor (~1.5 hours) - done
 
-- Add the tasks in the file table to `linux-box/tasks/remote-desktop.yml`
-- Stop Chrome before writing `Local State` and handle a missing file on a fresh
-  profile (no-op until first launch)
-- Run the role against erebor, then restart `chrome-remote-desktop@joe`
+- New `linux-box/tasks/browser-automation.yml` (tag `browser_automation`)
+  instead of growing `remote-desktop.yml`: apt packages, yes-dev clone over
+  https to `~/yes-dev`, a user `google-chrome.desktop` copy with the flag added
+  to every `Exec=`, autostart entries for Chrome and the engine, and the
+  `Local State` pref (Chrome is stopped only when the pref is missing)
+- The second run reports `changed=0`
 
-**Outcome:** after a full reboot of erebor and a fresh CRD login, with no hand
-steps, `ss -ltn` shows 9222, Chrome's command line includes
-`--force-renderer-accessibility=basic`, `watcher_linux.py` is running, and a
-test attach connects in under 3 s.
+**Outcome (measured):** after a full reboot with no hand steps, the CRD session
+came up on its own, Chrome was running with
+`--force-renderer-accessibility=basic`, the engine was running from autostart,
+9222 was listening, and 3 parallel attaches connected in 0.75-0.9 s with 3
+`[ACTION]` lines. Immich was back (200).
 
-### Phase 4: McpMux and end-to-end (~30 min)
+### Phase 4: McpMux and end-to-end (~30 min) - in progress
 
-- Add `chrome-devtools-erebor` to the space JSON and reload McpMux
-- Through `mcpmux_invoke_tool`, call `list_pages` on `chrome-devtools-erebor`
-- Commit and push the computer-settings changes
+- Added `chrome-devtools-erebor` to the space JSON, cloned from rivendell with
+  the host changed to `joe@192.168.0.190`. McpMux picked it up from the file
+  (`Added server from user config`) but shows it `bindable` / `disconnected`
+  with no tools discovered. It needs connecting in McpMux and adding to the
+  same feature sets as rivendell (`All`, `bundle:browser`)
+- The exact command from that entry, run directly over stdio:
+  `initialize` → 37 tools → `list_pages` returned erebor's real tabs
+  (New Tab, Takeout - Google Drive) in 3.1 s, with one `[ACTION]` in the
+  engine log and nobody at the screen
+- computer-settings changes not committed yet
 
-**Outcome:** `list_pages` returns erebor's real tabs (for example the Takeout
-Drive tab), the engine log shows the approval, and nobody touched the CRD
-screen.
+**Outcome:** the MCP itself works end to end. Left: an McpMux tool call
+through the mux, once the server is connected and bound.
 
 ## Key files referenced
 
